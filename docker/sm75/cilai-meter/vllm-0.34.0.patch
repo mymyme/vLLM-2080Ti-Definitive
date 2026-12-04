@@ -1,0 +1,288 @@
+--- a/vllm/entrypoints/openai/responses/api_router.py
++++ b/vllm/entrypoints/openai/responses/api_router.py
+@@ -4,10 +4,14 @@
+ 
+ from collections.abc import AsyncGenerator
+ from http import HTTPStatus
++from json import dumps
++
++from anyio import CancelScope
+ 
+ from fastapi import APIRouter, Depends, FastAPI, Request
+ from fastapi.responses import JSONResponse, StreamingResponse
+ 
++from vllm import cilai_engine_meter
+ from vllm.entrypoints.openai.responses.protocol import (
+     ResponsesRequest,
+     ResponsesResponse,
+@@ -33,16 +37,25 @@
+ 
+ async def _convert_stream_to_sse_events(
+     generator: AsyncGenerator[StreamingResponsesResponse, None],
++    on_disconnect=None,
+ ) -> AsyncGenerator[str, None]:
+     """Convert the generator to a stream of events in SSE format."""
+-    async for event in generator:
+-        event_type = getattr(event, "type", "unknown")
+-        # https://developer.mozilla.org/en-US/docs/Web/API/Server-sent_events/Using_server-sent_events#event_stream_format
+-        event_data = (
+-            f"event: {event_type}\ndata: "
+-            f"{event.model_dump_json(indent=None, by_alias=True)}\n\n"
+-        )
+-        yield event_data
++    completed = False
++    try:
++        async for event in generator:
++            if isinstance(event, dict):
++                yield f"event: {event['type']}\ndata: {dumps(event)}\n\n"
++                continue
++            event_type = getattr(event, "type", "unknown")
++            yield f"event: {event_type}\ndata: {event.model_dump_json(by_alias=True)}\n\n"
++        completed = True
++    finally:
++        if not completed and on_disconnect is not None:
++            with CancelScope(shield=True):
++                try:
++                    await on_disconnect()
++                finally:
++                    await generator.aclose()
+ 
+ 
+ @router.post(
+@@ -72,9 +85,47 @@
+     elif isinstance(generator, ResponsesResponse):
+         return JSONResponse(content=generator.model_dump(mode="json", by_alias=True))
+ 
++    engine_request = getattr(raw_request.state, "cilai_meter_engine_request", None)
++
++    async def stop_engine():
++        await handler.engine_client.abort(engine_request)
++
+     return StreamingResponse(
+-        content=_convert_stream_to_sse_events(generator), media_type="text/event-stream"
++        content=_convert_stream_to_sse_events(
++            generator, stop_engine if engine_request else None
++        ),
++        media_type="text/event-stream",
+     )
++
++
++@router.get("/v1/cilai-meter")
++async def cilai_meter_profile():
++    if not cilai_engine_meter.enabled():
++        return JSONResponse({}, status_code=404)
++    return {"profile": cilai_engine_meter.PROFILE}
++
++
++@router.post("/v1/cilai-meter/prepare", dependencies=[Depends(validate_json_request)])
++@with_cancellation
++@load_aware_call
++async def cilai_meter_prepare(request: ResponsesRequest, raw_request: Request):
++    handler = responses(raw_request)
++    if handler is None or not cilai_engine_meter.enabled():
++        return JSONResponse({}, status_code=404)
++    result = await handler.cilai_meter_prepare(request)
++    if isinstance(result, ErrorResponse):
++        return JSONResponse(
++            result.model_dump(mode="json", by_alias=True), status_code=result.error.code
++        )
++    return result
++
++
++@router.get("/v1/cilai-meter/usage/{attempt_id}")
++async def cilai_meter_usage(attempt_id: str):
++    if not cilai_engine_meter.enabled() or not cilai_engine_meter.valid_attempt(attempt_id):
++        return JSONResponse({}, status_code=404)
++    result = cilai_engine_meter.terminal(attempt_id)
++    return result if result is not None else JSONResponse({}, status_code=404)
+ 
+ 
+ @router.get("/v1/responses/{response_id}")
+--- a/vllm/entrypoints/openai/responses/protocol.py
++++ b/vllm/entrypoints/openai/responses/protocol.py
+@@ -16,6 +16,7 @@
+     ResponseContentPartDoneEvent,
+     ResponseCustomToolCallInputDeltaEvent,
+     ResponseCustomToolCallInputDoneEvent,
++    ResponseErrorEvent,
+     ResponseFunctionToolCall,
+     ResponseInputItemParam,
+     ResponseMcpCallArgumentsDeltaEvent,
+@@ -1088,6 +1089,7 @@
+     ResponseCreatedEvent
+     | ResponseInProgressEvent
+     | ResponseCompletedEvent
++    | ResponseErrorEvent
+     | ResponseIncompleteEvent
+     | ResponseOutputItemAddedEvent
+     | ResponseOutputItemDoneEvent
+--- a/vllm/entrypoints/openai/responses/serving.py
++++ b/vllm/entrypoints/openai/responses/serving.py
+@@ -11,6 +11,7 @@
+ 
+ from fastapi import Request
+ from openai.types.responses import (
++    ResponseErrorEvent,
+     ResponseOutputItem,
+     ResponseOutputItemDoneEvent,
+     ResponseOutputMessage,
+@@ -18,9 +19,8 @@
+     ResponseStatus,
+ )
+ from openai.types.responses.response_output_text import Logprob, LogprobTopLogprob
+-from pydantic import TypeAdapter
+-
+-from vllm import envs
++
++from vllm import cilai_engine_meter, envs
+ from vllm.config.utils import replace
+ from vllm.engine.protocol import EngineClient
+ from vllm.entrypoints.generate.base.protocol import (
+@@ -312,6 +312,36 @@
+             skip_mm_cache=skip_mm_cache,
+         )
+ 
++    async def cilai_meter_prepare(self, request: ResponsesRequest):
++        error = await self._check_model(request)
++        if error is not None:
++            return error
++        error = self._validate_create_responses_input(request)
++        if error is not None:
++            return error
++        if self.use_harmony or request.background or request.previous_response_id:
++            return self.create_error_response("Unsupported engine metering request")
++        error = self.online_renderer.validate_chat_template(
++            request_chat_template=None,
++            chat_template_kwargs=request.chat_template_kwargs,
++            trust_request_chat_template=self.online_renderer.trust_request_chat_template,
++        )
++        if error is not None:
++            return error
++        result = await self._render_resolved_response_inputs(
++            request, None, skip_mm_cache=True
++        )
++        if isinstance(result, ErrorResponse):
++            return result
++        error = self._validate_generator_input(result.engine_input)
++        if error is not None:
++            return error
++        return {
++            "profile": cilai_engine_meter.PROFILE,
++            "input_tokens": self._extract_prompt_len(result.engine_input),
++            "context_tokens": self.model_config.max_model_len,
++        }
++
+     async def create_responses(
+         self,
+         request: ResponsesRequest,
+@@ -360,6 +390,18 @@
+             # (i.e., their request's `store=True` just because it's the default
+             # value).
+             request.store = False
++
++        attempt = raw_request.headers.get("x-cilai-meter-attempt") if raw_request else None
++        if attempt is not None:
++            if not cilai_engine_meter.enabled() or not cilai_engine_meter.valid_attempt(attempt):
++                return self.create_error_response("Invalid engine metering attempt")
++            if (
++                self.use_harmony
++                or request.background
++                or request.previous_response_id
++                or envs.VLLM_USE_EXPERIMENTAL_PARSER_CONTEXT
++            ):
++                return self.create_error_response("Unsupported engine metering request")
+ 
+         # Handle the previous response ID.
+         prev_response_id = request.previous_response_id
+@@ -513,6 +555,21 @@
+                             )
+                         ),
+                     )
++            if attempt is not None:
++                if builtin_tool_list:
++                    return self.create_error_response("Unsupported engine metering tool")
++                if raw_request.headers.get("x-cilai-meter-input") != str(
++                    self._extract_prompt_len(engine_input)
++                ):
++                    return self.create_error_response("Engine metering input changed")
++                if not cilai_engine_meter.claim(attempt):
++                    return self.create_error_response("Duplicate engine metering attempt")
++                sampling_params.extra_args = {
++                    **(sampling_params.extra_args or {}),
++                    cilai_engine_meter.ATTEMPT_KEY: attempt,
++                }
++                raw_request.state.cilai_meter_engine_request = f"{request.request_id}_0"
++
+             generator = self._generate_with_builtin_tools(
+                 request_id=request.request_id,
+                 engine_input=engine_input,
+@@ -1244,8 +1301,22 @@
+             )
+ 
+         finish_reason: str | None = None
++        meter_attempt = (sampling_params.extra_args or {}).get(cilai_engine_meter.ATTEMPT_KEY)
++        meter_sequence = 0
+         async for ctx in result_generator:
+             assert isinstance(ctx, SimpleContext)
++            if meter_attempt and ctx.num_prompt_tokens:
++                meter_sequence += 1
++                yield {
++                    "type": "cilai.meter.usage",
++                    "attempt_id": meter_attempt,
++                    "sequence": meter_sequence,
++                    "usage": {
++                        "input": ctx.num_prompt_tokens,
++                        "cached": ctx.num_cached_tokens,
++                        "output": ctx.num_output_tokens,
++                    },
++                }
+             if ctx.last_output is None or not ctx.last_output.outputs:
+                 continue
+ 
+@@ -1415,10 +1486,15 @@
+                     _increment_sequence_number_and_return,
+                 ):
+                     yield event_data
+-            except GenerationError as e:
+-                error_json = self._convert_generation_error_to_streaming_response(e)
++            except GenerationError:
+                 yield _increment_sequence_number_and_return(
+-                    TypeAdapter(StreamingResponsesResponse).validate_json(error_json)
++                    ResponseErrorEvent(
++                        type="error",
++                        sequence_number=-1,
++                        code="server_error",
++                        message="Internal server error",
++                        param=None,
++                    )
+                 )
+                 return
+ 
+--- a/vllm/v1/core/sched/scheduler.py
++++ b/vllm/v1/core/sched/scheduler.py
+@@ -73,6 +73,7 @@
+     SchedulerStats,
+ )
+ from vllm.v1.outputs import DraftTokenIds, KVConnectorOutput, ModelRunnerOutput
++from vllm import cilai_engine_meter
+ from vllm.v1.request import Request, RequestStatus, StreamingUpdate
+ from vllm.v1.spec_decode.dynamic.utils import build_dynamic_sd_schedule_lookup
+ from vllm.v1.spec_decode.metrics import SpecDecodingStats
+@@ -2430,6 +2431,9 @@
+                         detailed=self.spec_decode_metrics_level == "detailed",
+                     )
+ 
++            if not output_is_stale and request.prefill_stats is not None:
++                cilai_engine_meter.capture_prefill(request, request.prefill_stats)
++
+             # Free encoder inputs only after the step has actually executed.
+             if request.has_encoder_inputs:
+                 self._free_encoder_inputs(request)
+@@ -3172,6 +3176,7 @@
+     ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+         assert request.is_finished()
+ 
++        cilai_engine_meter.record_finished(request)
+         if self.aux_output_connector is not None:
+             self.aux_output_connector.request_finished(request)
+         self._inflight_prefills.discard(request)
