@@ -24,6 +24,8 @@ vLLM Docker image `vllm/vllm-openai:v0.34.0`. [Upstream release](https://github.
 This repository maintains the SM75 patches, FlashQLA extension, launcher,
 and hardware profiles.
 
+This fork also contains an [experimental Tech2wild Qwen4 loader and six-stream image benchmark](experiments/tech2wild-qwen4/README.md) for two 16 GiB T10 GPUs. Hardware validation is pending.
+
 Starting with 0.3.x, deployments use Docker. Native builds are available in the [0.2.x release](https://github.com/weicj/vLLM-2080Ti-Definitive/releases/tag/v0.2.2-post3).
 
 Release history: [CHANGELOG.md](CHANGELOG.md)

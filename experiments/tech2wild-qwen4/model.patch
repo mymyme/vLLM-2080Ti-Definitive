@@ -1,0 +1,13 @@
+--- a/vllm/models/qwen4_exp/nvidia/model.py
++++ b/vllm/models/qwen4_exp/nvidia/model.py
+@@ -1142,6 +1142,10 @@
+     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
++        if getattr(self.config, "tech2wild_sm75", False):
++            from .tech2wild_checkpoint import merged_hc_weights
++
++            weights = merged_hc_weights(weights, self.config.text_config)
+         mapper = self.hf_to_vllm_mapper | WeightsMapper(
+             orig_to_new_substr={"mtp.": None},
+             orig_to_new_prefix={"visual.": None} if self.language_model_only else {},
+         )
+         loader = AutoWeightsLoader(

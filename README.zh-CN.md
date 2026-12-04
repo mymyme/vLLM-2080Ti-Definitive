@@ -22,6 +22,8 @@ profile 和验证资料。它基于上游 vLLM。再发布派生版本时必须�
 
 仓库维护 SM75 补丁、FlashQLA 扩展、启动脚本和硬件 profile。
 
+本 fork 增加了面向两张 16 GiB T10 的 [Tech2wild Qwen4 实验入口和六路图文压测](experiments/tech2wild-qwen4/README.zh-CN.md)，真机验证待完成。
+
 0.3.x 分支起，使用 Docker 部署。需要宿主机原生构建的用户可使用 [0.2.x 发行版](https://github.com/weicj/vLLM-2080Ti-Definitive/releases/tag/v0.2.2-post3)。
 
 版本记录：[CHANGELOG.md](CHANGELOG.md)
