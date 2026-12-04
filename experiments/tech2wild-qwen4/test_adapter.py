@@ -2,6 +2,8 @@
 """CPU checks for the loader and streaming benchmark. No CUDA or model service required."""
 import base64
 import json
+import subprocess
+import sys
 import tempfile
 import threading
 import unittest
@@ -9,6 +11,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 from PIL import Image
@@ -66,12 +69,14 @@ class StreamingTests(unittest.TestCase):
                     return self.send_error(404)
                 self.send_response(200)
                 self.end_headers()
-                self.wfile.write(json.dumps({"data": [{"id": SERVED_NAME}]}).encode())
+                self.wfile.write(json.dumps({"data": [{"id": self.server.model}]}).encode())
 
             def do_POST(self):
                 if self.path != "/v1/chat/completions":
                     return self.send_error(404)
                 data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                if data["model"] != self.server.model:
+                    return self.send_error(404)
                 parts = data["messages"][0]["content"]
                 answer = "323"
                 if isinstance(parts, list):
@@ -82,7 +87,16 @@ class StreamingTests(unittest.TestCase):
                         with Image.open(BytesIO(raw)) as img:
                             colours.append(names[img.getpixel((0, 0))])
                     if len(colours) == 9:
-                        self.server.gate.wait(timeout=10)
+                        with self.server.lock:
+                            level = self.server.arrivals // 12
+                            self.server.arrivals += 1
+                            self.server.active += 1
+                            self.server.peaks[level] = max(self.server.peaks.get(level, 0), self.server.active)
+                        try:
+                            self.server.gates[level].wait(timeout=10)
+                        finally:
+                            with self.server.lock:
+                                self.server.active -= 1
                     answer = json.dumps(["".join(colours)] * (4 if len(colours) == 9 else 1))
                     if self.server.wrong and colours[0] == "红":
                         answer = '["wrong"]'
@@ -92,18 +106,24 @@ class StreamingTests(unittest.TestCase):
                 events = [
                     {"choices": [{"delta": {"role": "assistant"}}]},
                     {"choices": [{"delta": {"reasoning": "thinking"}}]},
+                    {"choices": [{"delta": {"content": " "}}]},
                     {"choices": [{"delta": {"content": answer}, "finish_reason": self.server.finish}]},
                     {"choices": [], "usage": {"prompt_tokens": 100, "completion_tokens": 8}},
                 ]
                 for event in events:
-                    self.wfile.write(("data: " + json.dumps({"model": SERVED_NAME, **event}) + "\n\n").encode())
+                    self.wfile.write(("data: " + json.dumps({"model": self.server.model, **event}) + "\n\n").encode())
                 self.wfile.write(b"data: [DONE]\n\n")
 
-        class SixStreamServer(ThreadingHTTPServer):
+        class TestServer(ThreadingHTTPServer):
             request_queue_size = 16
 
-        self.server = SixStreamServer(("127.0.0.1", 0), Handler)
-        self.server.gate = threading.Barrier(6)
+        self.server = TestServer(("127.0.0.1", 0), Handler)
+        self.server.gates = [threading.Barrier(6)]
+        self.server.model = SERVED_NAME
+        self.server.lock = threading.Lock()
+        self.server.arrivals = 0
+        self.server.active = 0
+        self.server.peaks = {}
         self.server.wrong = False
         self.server.finish = "stop"
         self.addCleanup(self.server.server_close)
@@ -122,6 +142,48 @@ class StreamingTests(unittest.TestCase):
             self.assertLessEqual(row["ttft_ms"], row["first_content_ms"])
             self.assertLessEqual(row["first_content_ms"], row["elapsed_ms"])
 
+    def test_default_sweep_through_cli(self):
+        self.server.model = bench.ROUTES["radixark"][0]
+        self.server.gates = [threading.Barrier(n) for n in bench.LEVELS]
+        with tempfile.TemporaryDirectory() as tmp:
+            script = Path(bench.__file__).resolve()
+            path = Path(tmp) / "sweep.json"
+            args = [sys.executable, str(script), "sweep", "--base", self.base, "--output", str(path)]
+            subprocess.run(args, cwd=tmp, check=True)
+            data = json.loads(path.read_text())
+            self.assertNotEqual(subprocess.run(args, cwd=tmp, capture_output=True).returncode, 0)
+            self.assertEqual(json.loads(path.read_text()), data)
+        self.assertFalse(data["failures"])
+        self.assertEqual(data["model"], self.server.model)
+        self.assertEqual([r["concurrency"] for r in data["levels"]], list(bench.LEVELS))
+        self.assertEqual(self.server.peaks, dict(enumerate(bench.LEVELS)))
+        for level in data["levels"]:
+            self.assertEqual(level["request_count"], 12)
+            self.assertEqual(level["successful_requests"], 12)
+            self.assertEqual(level["completion_tokens"], 96)
+            self.assertAlmostEqual(level["aggregate_output_tokens_per_s"] * level["batch_wall_s"], 96, delta=1)
+            self.assertEqual([r["case"] for r in level["requests"]], list(range(1, 7)) * 2)
+            for metric in ("ttft_ms", "first_content_ms"):
+                self.assertGreater(level[metric]["median"], 0)
+                self.assertEqual(level[metric]["max"], max(x[metric] for x in level["requests"]))
+
+    def test_control_subset_exits_unsuccessful_on_wrong_answers(self):
+        self.server.wrong = True
+        self.server.gates = [threading.Barrier(2), threading.Barrier(4)]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "control.json"
+            result = subprocess.run([sys.executable, str(Path(bench.__file__).resolve()), "sweep",
+                                     "--route", "tech2wild", "--base", self.base, "--concurrency",
+                                     "2", "4", "--output", str(path)], cwd=tmp)
+            data = json.loads(path.read_text())
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(data["model"], SERVED_NAME)
+        self.assertEqual(self.server.peaks, {0: 2, 1: 4})
+        self.assertEqual(len(data["failures"]), 8)
+        for level in data["levels"]:
+            self.assertEqual(level["successful_requests"], 8)
+            self.assertNotIn("aggregate_output_tokens_per_s", level)
+
     def test_semantic_failure(self):
         self.server.wrong = True
         result = bench.run(self.base, SERVED_NAME, "six", "", 64)
@@ -134,6 +196,22 @@ class StreamingTests(unittest.TestCase):
         self.server.finish = "length"
         with self.assertRaisesRegex(ValueError, "Incomplete stream"):
             bench.run(self.base, SERVED_NAME, "smoke", "", 64)
+
+    def test_visible_latency_excludes_whitespace_and_reasoning(self):
+        chunks = [
+            {"choices": [{"delta": {"role": "assistant"}}]},
+            {"choices": [{"delta": {"reasoning": "work"}}]},
+            {"choices": [{"delta": {"content": " "}}]},
+            {"choices": [{"delta": {"content": "字"}, "finish_reason": "stop"}],
+             "usage": {"prompt_tokens": 10, "completion_tokens": 2}},
+        ]
+        wire = "".join("data: " + json.dumps({"model": SERVED_NAME, **c}) + "\n\n" for c in chunks)
+        with patch.object(bench, "urlopen", return_value=BytesIO((wire + "data: [DONE]\n\n").encode())), \
+                patch.object(bench.time, "perf_counter", side_effect=[0, 1, 2, 3, 4, 5]):
+            _, _, answer, row = bench.stream(self.base, SERVED_NAME, [], 8)
+        self.assertEqual(answer, "字")
+        self.assertEqual(row["ttft_ms"], 2000)
+        self.assertEqual(row["first_content_ms"], 4000)
 
     def test_requires_selected_model(self):
         with self.assertRaisesRegex(ValueError, "absent"):

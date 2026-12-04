@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Check an isolated model server, then measure six concurrent multimodal streams."""
+"""Measure multimodal throughput and first-token latency on an isolated Qwen4 server."""
 import argparse
 import base64
 import concurrent.futures
+import hashlib
 import json
 import statistics
 import struct
@@ -13,6 +14,12 @@ from pathlib import Path
 from urllib.request import Request, urlopen
 
 from checkpoint import SERVED_NAME
+
+LEVELS = (1, 2, 4, 6)
+ROUTES = {
+    "radixark": ("qwen4-radixark-nvfp4", "http://127.0.0.1:18940/v1"),
+    "tech2wild": (SERVED_NAME, "http://127.0.0.1:18941/v1"),
+}
 
 PALETTE = {"红": (255, 0, 0), "绿": (0, 255, 0), "蓝": (0, 0, 255), "黄": (255, 255, 0)}
 CASES = ("红蓝黄绿红蓝黄绿红", "绿黄蓝红绿黄蓝红绿", "蓝红绿黄蓝红绿黄蓝",
@@ -78,7 +85,7 @@ def stream(base, model, messages, cap, gate=None):
                 if first_token is None and (content or reason):
                     first_token = now
                 if content:
-                    if first_content is None:
+                    if first_content is None and content.strip():
                         first_content = now
                     answer.append(content)
                 if choice.get("finish_reason"):
@@ -94,7 +101,44 @@ def stream(base, model, messages, cap, gate=None):
     }
 
 
-def run(base, model, mode, filler, cap):
+def measure_level(base, model, inputs, cap, concurrency):
+    gate = threading.Barrier(concurrency)
+    timings = []
+    failures = []
+    rows = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=concurrency) as pool:
+        futures = [
+            pool.submit(stream, base, model, messages, cap, gate if i < concurrency else None)
+            for i, (_, messages) in enumerate(inputs)
+        ]
+        for request, ((case, _), future) in enumerate(zip(inputs, futures), 1):
+            row = {"request": request, "case": case + 1}
+            rows.append(row)
+            try:
+                start, end, answer, metrics = future.result()
+                row.update(metrics)
+                timings.append((start, end))
+                if json.loads(answer) != [CASES[case]] * 4:
+                    raise ValueError(f"Unexpected image order: {answer[:160]}")
+            except Exception as error:
+                row["error"] = str(error)
+                failures.append({"request": request, "case": case + 1, "error": str(error)})
+
+    report = {"concurrency": concurrency, "request_count": len(inputs),
+              "successful_requests": len(inputs) - len(failures), "requests": rows, "failures": failures}
+    if not failures:
+        duration = max(end for _, end in timings) - min(start for start, _ in timings)
+        tokens = sum(row["completion_tokens"] for row in rows)
+        report["completion_tokens"] = tokens
+        report["batch_wall_s"] = round(duration, 4)
+        report["aggregate_output_tokens_per_s"] = round(tokens / duration, 2)
+        for metric in ("ttft_ms", "first_content_ms"):
+            values = [row[metric] for row in rows]
+            report[metric] = {"median": round(statistics.median(values), 2), "max": max(values)}
+    return report
+
+
+def run(base, model, mode, filler, cap, levels=LEVELS):
     with urlopen(base + "/models", timeout=10) as response:
         ids = [item["id"] for item in json.load(response)["data"]]
     if model not in ids:
@@ -109,51 +153,51 @@ def run(base, model, mode, filler, cap):
             raise ValueError(f"Unexpected image completion: {answer!r}")
         return {"mode": mode, "model": model, "text": text, "image": img}
 
-    gate = threading.Barrier(6)
-    inputs = [make_image_case(colours, i, filler if i == 4 else "", 4)
-              for i, colours in enumerate(CASES)]
-    with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
-        futures = [pool.submit(stream, base, model, msgs, cap, gate) for msgs in inputs]
-        results = []
-        failures = []
-        for i, future in enumerate(futures):
-            try:
-                start, end, answer, row = future.result()
-                row["case"] = i + 1
-                results.append((start, end, row))
-                if json.loads(answer) != [CASES[i]] * 4:
-                    raise ValueError(f"Unexpected image order: {answer[:160]}")
-            except Exception as error:
-                failures.append({"case": i + 1, "error": str(error)})
-    report = {"mode": mode, "model": model, "requests": [r[2] for r in results], "failures": failures}
-    if not failures:
-        duration = max(r[1] for r in results) - min(r[0] for r in results)
-        report["batch_wall_s"] = round(duration, 4)
-        report["aggregate_output_tokens_per_s"] = round(sum(r[2]["completion_tokens"] for r in results) / duration, 2)
-        for metric in ("ttft_ms", "first_content_ms"):
-            values = [row[metric] for _, _, row in results]
-            report[metric] = {"median": round(statistics.median(values), 2), "max": max(values)}
-    return report
+    cases = [(i, make_image_case(colours, i, filler if i == 4 else "", 4))
+             for i, colours in enumerate(CASES)]
+    if mode == "six":
+        return {"mode": mode, "model": model, **measure_level(base, model, cases, cap, 6)}
+
+    # Keep the workload identical across levels, including the large image and longer prompt.
+    inputs = cases * 2
+    measurements = [measure_level(base, model, inputs, cap, level) for level in levels]
+    return {
+        "mode": mode, "model": model, "images_per_request": 9, "max_tokens": cap,
+        "long_text_sha256": hashlib.sha256(filler.encode("utf-8")).hexdigest(),
+        "levels": measurements,
+        "failures": [{"concurrency": m["concurrency"], **f} for m in measurements for f in m["failures"]],
+    }
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=["smoke", "six"])
-    parser.add_argument("--base", default="http://127.0.0.1:18941/v1")
-    parser.add_argument("--model", default=SERVED_NAME)
+    parser.add_argument("mode", choices=["sweep", "smoke", "six"])
+    parser.add_argument("--route", choices=ROUTES,
+                        help="sweep defaults to radixark; smoke and six retain the tech2wild endpoint")
+    parser.add_argument("--base", help="override the selected route's OpenAI-compatible base URL")
+    parser.add_argument("--model", help="override the served model ID")
+    parser.add_argument("--concurrency", nargs="+", type=int, choices=LEVELS,
+                        help="sweep levels in execution order (default: 1 2 4 6)")
     parser.add_argument("--long-text", type=Path, help="UTF-8 text prepended to case 5; use the same file for comparisons")
     parser.add_argument("--max-tokens", type=int, default=256)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     if args.max_tokens < 1:
         parser.error("--max-tokens must be positive")
+    if args.concurrency and (args.mode != "sweep" or len(set(args.concurrency)) != len(args.concurrency)):
+        parser.error("--concurrency requires sweep and each level may be specified once")
+    route = args.route or ("radixark" if args.mode == "sweep" else "tech2wild")
+    default_model, default_base = ROUTES[route]
+    model = args.model or default_model
+    base = (args.base or default_base).rstrip("/")
     filler = args.long_text.read_text(encoding="utf-8") if args.long_text else "这是一条模型检索测试记录。\n" * 128
     # Reserve a new report before submitting requests; keep results from previous runs.
     with args.output.open("x", encoding="utf-8") as file:
         try:
-            result = run(args.base.rstrip("/"), args.model, args.mode, filler, args.max_tokens)
+            result = run(base, model, args.mode, filler, args.max_tokens, args.concurrency or LEVELS)
         except Exception as error:
-            result = {"mode": args.mode, "failures": [{"error": str(error)}]}
+            result = {"mode": args.mode, "model": model, "failures": [{"error": str(error)}]}
+        result["route"] = route
         json.dump(result, file, indent=2, ensure_ascii=False)
         file.write("\n")
     if result.get("failures"):

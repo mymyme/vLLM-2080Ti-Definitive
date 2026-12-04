@@ -948,6 +948,7 @@ NON_INTERACTIVE_CONFIG_KEYS=(
   START_TIMEOUT
   MM_IMAGE_LIMIT
   MM_LIMIT_JSON
+  MM_PROCESSOR_CACHE_GB
   CUDA_VISIBLE_DEVICES
   CUDA_DEVICE_ORDER
 )
@@ -5032,6 +5033,9 @@ build_args() {
   fi
   if [[ "$MODEL_FAMILY" == qwen4_moe ]]; then
     VLLM_ARGS+=(--trust-remote-code --moe-backend marlin --kernel-config.enable_jit_warmup=false)
+    if [[ -n "${MM_PROCESSOR_CACHE_GB:-}" ]]; then
+      VLLM_ARGS+=(--mm-processor-cache-gb "$MM_PROCESSOR_CACHE_GB")
+    fi
   fi
   if [[ "${QWEN_FLASH_HAS_PLE:-0}" == 1 ]]; then
     case "$RESOLVED_PLE_PLACEMENT" in

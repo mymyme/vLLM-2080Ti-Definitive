@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Adapt the released Tech2wild checkpoint to the v0.3.2 SM75 Qwen4Exp runtime."""
+"""Adapt the released Tech2wild checkpoint to the v0.3.3 SM75 Qwen4Exp runtime."""
 import json
 from collections import defaultdict
 from pathlib import Path
