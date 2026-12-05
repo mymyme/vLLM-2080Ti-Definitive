@@ -1,0 +1,101 @@
+--- a/vllm/v1/core/sched/scheduler.py
++++ b/vllm/v1/core/sched/scheduler.py
+@@ -8,4 +8,5 @@
+ from typing import Any
+
++from vllm import cilai_request_snapshot
+ from vllm.compilation.cuda_graph import CUDAGraphStat
+ from vllm.config import KVEventsConfig, VllmConfig
+@@ -525,4 +526,10 @@
+         self._aborted_kv_loads: set[str] = set()
+
++        self._cilai_request_snapshots = cilai_request_snapshot.maybe_start(
++            vllm_config.model_config.served_model_name,
++            self.parallel_config.data_parallel_size,
++            self.num_sampled_tokens_per_step,
++        )
++
+     def _drafts_unused(
+         self, request: Request, num_computed_tokens: int, num_new_tokens: int
+@@ -1671,4 +1678,10 @@
+                 request.status = RequestStatus.RUNNING
+                 request.num_computed_tokens = num_computed_tokens
++                if self._cilai_request_snapshots is not None:
++                    self._cilai_request_snapshots.admit(
++                        request,
++                        num_new_local_computed_tokens if did_prefix_cache_lookup else None,
++                        num_external_computed_tokens,
++                    )
+                 self._set_kv_fetch_stage(request, None)
+                 drafts_needed = drafts_needed or not self._drafts_unused(
+@@ -1871,4 +1884,6 @@
+         with record_function_or_nullcontext("schedule: update_after_schedule"):
+             self._update_after_schedule(scheduler_output)
++        if self._cilai_request_snapshots is not None:
++            self._cilai_request_snapshots.capture(self.running)
+         return scheduler_output
+
+@@ -1925,4 +1940,6 @@
+         request.num_output_placeholders = 0
+         request.num_preemptions += 1
++        if self._cilai_request_snapshots is not None:
++            self._cilai_request_snapshots.preempt(request)
+         if self.log_stats:
+             request.record_event(EngineCoreEventType.PREEMPTED, timestamp)
+@@ -2339,4 +2356,7 @@
+         model_runner_output: ModelRunnerOutput,
+     ) -> dict[int, EngineCoreOutputs]:
++        request_snapshots = self._cilai_request_snapshots
++        if request_snapshots is not None:
++            output_observed_at = request_snapshots.clock()
+         sampled_token_ids = model_runner_output.sampled_token_ids
+         logprobs = model_runner_output.logprobs
+@@ -2537,4 +2557,13 @@
+                 stopped = True
+
++            if (
++                request_snapshots is not None
++                and not output_is_stale
++                and request.status != RequestStatus.FINISHED_ERROR
++            ):
++                request_snapshots.complete(
++                    request, len(new_token_ids), output_observed_at
++                )
++
+             routed_experts = None
+             should_emit_output = bool(
+@@ -2779,4 +2808,6 @@
+             eco.scheduler_stats = stats
+
++        if request_snapshots is not None:
++            request_snapshots.capture(self.running)
+         return engine_core_outputs
+
+@@ -3204,4 +3235,6 @@
+                 self._aborted_kv_loads.add(request.request_id)
+
++        if running_requests_to_remove and self._cilai_request_snapshots is not None:
++            self._cilai_request_snapshots.capture(self.running, force=True)
+         return valid_requests
+
+@@ -3497,4 +3530,6 @@
+     def shutdown(self) -> None:
+         logger.debug_once("[shutdown] Scheduler: start")
++        if self._cilai_request_snapshots is not None:
++            self._cilai_request_snapshots.close()
+         if self.kv_event_publisher:
+             self.kv_event_publisher.shutdown()
+@@ -3704,4 +3739,6 @@
+             request.num_computed_tokens = request.num_tokens - 1
+         self.finished_recving_kv_req_ids.remove(request.request_id)
++        if self._cilai_request_snapshots is not None:
++            self._cilai_request_snapshots.cache_ready(request)
+
+     def _handle_blocked_waiting_request(self, request: Request) -> bool:
+@@ -3873,4 +3910,6 @@
+
+                 affected_req_ids.add(request.request_id)
++                if self._cilai_request_snapshots is not None:
++                    self._cilai_request_snapshots.cache_invalidated(request)
+
+         return affected_req_ids, total_affected_tokens, blocks_to_evict

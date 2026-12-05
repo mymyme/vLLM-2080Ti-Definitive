@@ -1,5 +1,6 @@
 """Activate metering on the host's pinned Qwen4 container and verify it."""
 
+import argparse
 import http.client
 import json
 import os
@@ -7,6 +8,7 @@ from pathlib import Path
 import re
 import shutil
 import socket
+import stat
 import subprocess
 import sys
 import time
@@ -22,11 +24,15 @@ ROOT = Path(__file__).resolve().parent
 URL = "http://127.0.0.1:18940"
 DOCKER = "/usr/bin/docker"
 CTL = "/usr/bin/systemctl"
+SNAPSHOT_TARGET = "/var/lib/cilai-model-runtime"
+SNAPSHOT_NAME = "requests.json"
+SCHEDULER = "vllm/v1/core/sched/scheduler.py"
+REQUEST_OBSERVER = "vllm/cilai_request_snapshot.py"
 FILES = (
     "vllm/entrypoints/openai/responses/api_router.py",
     "vllm/entrypoints/openai/responses/protocol.py",
     "vllm/entrypoints/openai/responses/serving.py",
-    "vllm/v1/core/sched/scheduler.py",
+    SCHEDULER,
 )
 
 
@@ -79,7 +85,7 @@ def verify_host():
         raise RuntimeError("Qwen4 unit is not active")
 
 
-def prepare_overlay(container):
+def prepare_overlay(container, *, request_snapshots=False):
     site = output(
         DOCKER, "exec", container, "/usr/bin/python3", "-c",
         "from importlib.util import find_spec; from pathlib import Path; "
@@ -99,9 +105,17 @@ def prepare_overlay(container):
     with (ROOT / "vllm-0.34.0.patch").open() as patch:
         run("/usr/bin/patch", "-p1", "--fuzz=0", "--batch", "--forward", cwd=overlay, stdin=patch)
     shutil.copyfile(ROOT / "engine_meter.py", overlay / "vllm/cilai_engine_meter.py")
+    snapshots = ROOT / "request-snapshot-overlay"
+    if request_snapshots:
+        run(sys.executable, str(ROOT / "prepare_snapshot.py"),
+            str(overlay / SCHEDULER), str(snapshots))
+    modules = (*FILES, "vllm/cilai_engine_meter.py")
+    if request_snapshots:
+        modules += (REQUEST_OBSERVER,)
     mounts = []
-    for relative in (*FILES, "vllm/cilai_engine_meter.py"):
-        local = overlay / relative
+    for relative in modules:
+        local = (snapshots if request_snapshots and relative in (SCHEDULER, REQUEST_OBSERVER)
+                 else overlay) / relative
         source = local.read_text()
         compile(source, relative, "exec")
         local.chmod(0o644)
@@ -130,7 +144,34 @@ def wait_ready(*, metered):
     raise RuntimeError("Qwen4 startup timed out")
 
 
-def activate():
+def require_private_directory(path, uid):
+    path = path.resolve(strict=True)
+    info = path.stat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != uid or info.st_mode & 0o077 or any(path.iterdir()):
+        raise RuntimeError("Request snapshots require an unused private directory owned by the engine user")
+    return path
+
+
+def wait_snapshot(directory):
+    expected = {row["id"] for row in read_json("/v1/models")["data"]}
+    path = directory / SNAPSHOT_NAME
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        try:
+            info = path.lstat()
+            if stat.S_ISREG(info.st_mode) and not info.st_mode & 0o077 and info.st_size <= 128 * 1024:
+                value = json.loads(path.read_text())
+                if set(value) == {"at", "model", "requests"} and value["model"] in expected and (
+                    isinstance(value["requests"], list) and time.time() - 5 <= value["at"] <= time.time() + 2
+                ):
+                    return
+        except (OSError, TypeError, ValueError):
+            pass
+        time.sleep(.25)
+    raise RuntimeError("Engine request snapshot did not become ready")
+
+
+def activate(snapshot_directory=None):
     verify_host()
     baseline = inspect(NAME)
     config = baseline["Config"]
@@ -141,10 +182,13 @@ def activate():
             or baseline["HostConfig"]["AutoRemove"] or "--speculative-config" in args
             or json.loads(args[args.index("--engram-config") + 1]).get("disk_offload") is not False
             or config["User"] != "1000:1000" or "--tool-call-parser" in args
-            or any(env.startswith("CILAI_ENGINE_METER_DB=") for env in config["Env"])):
+            or any(env.startswith(("CILAI_ENGINE_METER_DB=", "CILAI_MODEL_RUNTIME_FILE="))
+                   for env in config["Env"])):
         raise RuntimeError("Existing container does not match the validated RAM baseline")
 
-    mounts = prepare_overlay(old)
+    if snapshot_directory is not None:
+        snapshot_directory = require_private_directory(snapshot_directory, int(config["User"].split(":")[0]))
+    mounts = prepare_overlay(old, request_snapshots=snapshot_directory is not None)
     state = ROOT / "state"
     state.mkdir(mode=0o700)
     os.chown(state, 1000, 1000)
@@ -152,6 +196,9 @@ def activate():
     mounts.append({"Type": "bind", "Source": str(state), "Target": target})
     config["Cmd"] = [*args, "--enable-auto-tool-choice", "--tool-call-parser", "qwen4"]
     config["Env"].append(f"CILAI_ENGINE_METER_DB={target}/attempts.sqlite")
+    if snapshot_directory is not None:
+        mounts.append({"Type": "bind", "Source": str(snapshot_directory), "Target": SNAPSHOT_TARGET})
+        config["Env"].append(f"CILAI_MODEL_RUNTIME_FILE={SNAPSHOT_TARGET}/{SNAPSHOT_NAME}")
     host_config = baseline["HostConfig"]
     host_config["Mounts"] = [*(host_config.get("Mounts") or []), *mounts]
     stamp = time.strftime("%Y%m%d-%H%M%S")
@@ -166,6 +213,8 @@ def activate():
         run(DOCKER, "rename", new, NAME)
         run(CTL, "start", UNIT)
         wait_ready(metered=True)
+        if snapshot_directory is not None:
+            wait_snapshot(snapshot_directory)
         run(sys.executable, "-I", str(ROOT / "smoke.py"))
     except (Exception, KeyboardInterrupt):
         with (ROOT / "candidate-engine.log").open("w") as logs:
@@ -183,4 +232,6 @@ def activate():
 
 
 if __name__ == "__main__":
-    activate()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--request-snapshot-dir", type=Path)
+    activate(parser.parse_args().request_snapshot_dir)
