@@ -81,11 +81,14 @@ def verify_host():
 
 def prepare_overlay(container):
     site = output(
-        DOCKER, "exec", container, "python3", "-c",
-        "import importlib.metadata as m; print(m.distribution('vllm').locate_file('').resolve())",
+        DOCKER, "exec", container, "/usr/bin/python3", "-c",
+        "from importlib.util import find_spec; from pathlib import Path; "
+        "print(Path(find_spec('vllm').origin).resolve().parent.parent)",
     )
-    if not re.fullmatch(r"/[A-Za-z0-9_./-]+/site-packages", site):
-        raise RuntimeError("Unexpected vLLM package location")
+    if (not re.fullmatch(r"/[A-Za-z0-9_./-]+/(?:dist|site)-packages", site)
+            or ".." in Path(site).parts):
+        raise RuntimeError(f"Unexpected vLLM package location: {site!r}")
+    print(f"Validating vLLM source in {site}", flush=True)
     overlay = ROOT / "overlay"
     overlay.mkdir(mode=0o755)
     for relative in FILES:
