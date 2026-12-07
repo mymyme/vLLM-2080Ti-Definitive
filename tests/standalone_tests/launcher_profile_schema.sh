@@ -195,6 +195,50 @@ assert_eq TRITON_ATTN "$SPECULATIVE_ATTENTION_BACKEND" "dflash attention backend
 assert_eq float16 "$SPECULATIVE_KV_CACHE_DTYPE" "dflash draft KV dtype"
 assert_eq detailed "$PER_REQUEST_SPEC_DECODE_METRICS" "dflash metrics"
 
+MODEL_FAMILY=qwen35
+TP_SIZE=2
+PP_SIZE=1
+KV_CACHE_DTYPE=fp8
+SPECULATIVE_MODEL=/models/Qwen3.8-27B-DFlash2
+assert_eq LBNHC "$(docker_resolved_kv_cache_layout)" "Qwen TP2 DFlash2 KV layout"
+mkdir "$model_dir/draft"
+printf '%s\n' '{"architectures":["DFlash2DraftModel"]}' > "$model_dir/draft/config.json"
+SPECULATIVE_MODEL=$model_dir/draft
+assert_eq LBNHC "$(docker_resolved_kv_cache_layout)" "local DFlash2 checkpoint architecture"
+SPECULATIVE_MODEL=/models/Qwen3.8-27B-DFlash
+assert_eq BLHNC "$(docker_resolved_kv_cache_layout)" "Qwen TP2 DFlash KV layout"
+unset SPECULATIVE_MODEL SPECULATIVE_METHOD
+SPECULATIVE_CONFIG='{"method":"dflash","model":"incoai/Qwen3.8-27B-DFlash2"}'
+assert_eq LBNHC "$(docker_resolved_kv_cache_layout)" "Qwen TP2 configured DFlash2 KV layout"
+VLLM_KV_CACHE_LAYOUT=BLHNC
+assert_eq BLHNC "$(docker_resolved_kv_cache_layout)" "explicit DFlash layout override"
+unset VLLM_KV_CACHE_LAYOUT SPECULATIVE_CONFIG
+SPECULATIVE_METHOD=dflash
+
+(
+  MODEL_FAMILY=qwen4_moe
+  TP_SIZE=4
+  assert_eq BLNHC "$(docker_resolved_kv_cache_layout)" "Qwen4 FP8 KV layout"
+
+  MODEL_FAMILY=qwen4
+  FLASH_NEXT_ROUTE=gguf
+  assert_eq BLNHC "$(docker_resolved_kv_cache_layout)" "Flash Next GGUF FP8 KV layout"
+  SPECULATIVE_METHOD=none
+  PP_SIZE=2
+  assert_eq "" "$(docker_resolved_kv_cache_layout)" "Flash Next GGUF pipeline backend layout"
+
+  MODEL_FAMILY=inkling2
+  unset FLASH_NEXT_ROUTE
+  PP_SIZE=1
+  assert_eq LBNHC "$(docker_resolved_kv_cache_layout)" "Inkling AR FP8 KV layout"
+  SPECULATIVE_METHOD=dflash
+  assert_eq LBNHC "$(docker_resolved_kv_cache_layout)" "Inkling DFlash2 FP8 KV layout"
+  SPECULATIVE_METHOD=dspark
+  assert_eq "" "$(docker_resolved_kv_cache_layout)" "Inkling DSpark backend layout"
+  VLLM_KV_CACHE_LAYOUT=LBNHC
+  assert_eq LBNHC "$(docker_resolved_kv_cache_layout)" "Inkling DSpark explicit layout"
+)
+
 MODEL_DIR=/tmp/test-model
 SERVED_NAME=test-model
 PORT=18000

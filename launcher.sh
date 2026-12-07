@@ -395,6 +395,27 @@ effective_speculative_model() {
   fi
 }
 
+is_dflash2_draft() {
+  local draft=$1
+  if [[ -r "$draft/config.json" && -n "$draft" ]]; then
+    python3 - "$draft/config.json" <<'PY'
+import json
+import sys
+
+try:
+    with open(sys.argv[1], encoding="utf-8") as stream:
+        config = json.load(stream)
+except (OSError, ValueError):
+    raise SystemExit(1)
+
+architectures = config.get("architectures") if isinstance(config, dict) else None
+raise SystemExit(not (isinstance(architectures, list) and "DFlash2DraftModel" in architectures))
+PY
+  else
+    [[ "${draft,,}" == *dflash2* ]]
+  fi
+}
+
 effective_speculative_method() {
   local method model_ref
 
@@ -1403,13 +1424,19 @@ resolve_profile_file() {
     return 0
   fi
   # Resolve old shipped profile names in saved launcher state and scripts.
-  case "$file" in
+  case "${file%.env}" in
     "$PROFILE_DIR"/2x2080Ti/qwen27b/*|"$PROFILE_DIR"/2xT10/qwen27b/*|"$PROFILE_DIR"/4xT10/qwen27b/*)
       renamed=${file#"$PROFILE_DIR"/}
       renamed="$PROFILE_DIR/${renamed/\/qwen27b\//\/qwen38-27b\/}"
       ;;
     "$PROFILE_DIR"/2x2080Ti/qwen35b/*)
       renamed="$PROFILE_DIR/2x2080Ti/qwen36-35b/${file#"$PROFILE_DIR"/2x2080Ti/qwen35b/}"
+      ;;
+    "$PROFILE_DIR"/2x2080Ti/qwen4-35b-a3b/nvfp4/dflash2-fp8kv-2x500K-text-image)
+      renamed="${file%/*}/dflash2-fp8kv-2x524K-text-image.env"
+      ;;
+    "$PROFILE_DIR"/2x2080Ti/qwen4-35b-a3b/nvfp4/dflash2-fp8kv-4x250K-text-image)
+      renamed="${file%/*}/dflash2-fp8kv-4x262K-text-image.env"
       ;;
     "$PROFILE_DIR"/2xT10/inkling-2-mini/official/*|"$PROFILE_DIR"/4xT10/inkling-2-mini/official/*)
       renamed="${file/\/inkling-2-mini\/official\//\/inkling-2-mini\/}"
@@ -1568,7 +1595,7 @@ list_profiles() {
 list_profiles_for_model() {
   local family=$1
   local quantization=${2:-}
-  local profile profile_file profile_family profile_variant
+  local profile profile_file profile_family profile_variant profile_quantization
 
   while IFS= read -r profile; do
     [[ -n "$profile" ]] || continue
@@ -1585,6 +1612,13 @@ list_profiles_for_model() {
     fi
     if [[ "$family" == qwen* && -n "$quantization" && "$quantization" != fp8 && "$profile_variant" == fp8 ]]; then
       continue
+    fi
+    if [[ "$family" == qwen4_moe && "$profile_family" == qwen4_moe && -n "$quantization" ]]; then
+      profile_quantization=$(read_profile_value "$profile_file" QUANTIZATION)
+      if [[ "$quantization" != "$profile_quantization" &&
+            ( "$quantization" == compressed-tensors || "$profile_quantization" == compressed-tensors ) ]]; then
+        continue
+      fi
     fi
 
     printf '%s\n' "$profile"
@@ -4669,7 +4703,11 @@ quant = config.get("quantization_config") or config.get("text_config", {}).get("
 method = quant.get("quant_method")
 if method == "modelopt" and quant.get("quant_algo") == "MIXED_PRECISION":
     method = "modelopt_mixed"
-if method in {"fp8", "modelopt", "modelopt_mixed"}:
+if method in {"fp8", "modelopt", "modelopt_mixed"} or (
+    method == "compressed-tensors"
+    and quant.get("provider") == "auto-round"
+    and quant.get("format") == "pack-quantized"
+):
     print(method)
 PY_QUANT
   elif [[ "$dir" == *fp8* ]]; then
@@ -6321,7 +6359,7 @@ prepare_runtime_defaults() {
   validate_speculative_route || return 1
   if [[ -n "${DECODE_CONTEXT_PARALLEL_SIZE:-}" ]]; then
     if [[ "$DECODE_CONTEXT_PARALLEL_SIZE" != 2 || "$MODEL_FAMILY" != qwen4_moe ||
-          "$TP_SIZE" != 4 || "${PP_SIZE:-1}" != 1 || "${VLLM_KV_CACHE_LAYOUT:-}" != BLNHC ||
+          "$TP_SIZE" != 4 || "${PP_SIZE:-1}" != 1 || "$(docker_resolved_kv_cache_layout)" != BLNHC ||
           "${KV_CACHE_DTYPE:-}" != fp8 || "$(effective_speculative_method)" != dflash ]]; then
       echo "ERROR: This context-parallel route requires Qwen4 DFlash2, FP8 KV, TP4 × PP1, DCP2, and BLNHC." >&2
       return 1
@@ -6346,6 +6384,8 @@ print_review() {
   fi
   banner
   local message_type=${MESSAGE_TYPE:-text-only} ple_label=n/a kv_budget=auto
+  local kv_layout
+  kv_layout=$(docker_resolved_kv_cache_layout)
   if [[ -n "${KV_CACHE_MIB:-}" ]]; then
     kv_budget="$KV_CACHE_MIB MiB/GPU"
   fi
@@ -6376,7 +6416,7 @@ Launch summary:
   Parallel layout:      TP${TP_SIZE} x PP${PP_SIZE:-1}
   TP/PP rank layout:    $(format_tp_rank_groups "${GPU_DEVICES:-$(detect_default_gpu_devices)}" "$TP_SIZE")
   KV precision:         ${KV_CACHE_DTYPE:-fp16}
-  KV page layout:       ${VLLM_KV_CACHE_LAYOUT:-auto}${DECODE_CONTEXT_PARALLEL_SIZE:+ (DCP=${DECODE_CONTEXT_PARALLEL_SIZE})}
+  KV page layout:       ${kv_layout:-auto}${DECODE_CONTEXT_PARALLEL_SIZE:+ (DCP=${DECODE_CONTEXT_PARALLEL_SIZE})}
   TQ diagnostics:       $(current_tq_diagnostics_label)
   Prefix cache:         $(current_prefix_cache_label)
   Disk KV cache:        ${KV_DISK_CACHE_DIR:-disabled}
