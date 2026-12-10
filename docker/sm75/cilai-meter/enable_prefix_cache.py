@@ -102,13 +102,23 @@ def main():
         base_check = release["check_service"]
 
         def checked_service(helpers, directory, label, historical=()):
-            rows = base_check(helpers, directory, label, historical)
-            if label is not None:
-                path = directory / "prefix-cache-probe.json"
-                with path.open("x") as stream:
-                    subprocess.run(("/usr/bin/python3", "-I", str(directory / "check_prefix_cache.py")),
-                                   stdout=stream, check=True, timeout=600)
-            return rows
+            try:
+                rows = base_check(helpers, directory, label, historical)
+                if label is not None:
+                    path = directory / "prefix-cache-probe.json"
+                    with path.open("x") as stream:
+                        subprocess.run(("/usr/bin/python3", "-I", str(directory / "check_prefix_cache.py")),
+                                       stdout=stream, check=True, timeout=600)
+                return rows
+            except BaseException:
+                if label is not None:
+                    with (directory / "candidate-engine.log").open("w") as stream:
+                        subprocess.run((helpers["DOCKER"], "logs", "--tail", "240", target),
+                                       stdout=stream, stderr=stream, check=False)
+                    with (directory / "candidate-state.json").open("w") as stream:
+                        subprocess.run((helpers["DOCKER"], "inspect", "--format", "{{json .State}}", target),
+                                       stdout=stream, stderr=stream, check=False)
+                raise
 
         release["check_service"] = checked_service
         release["switch"](ops, work, BASELINE, target, runner, "prefix-cache", receipts)
