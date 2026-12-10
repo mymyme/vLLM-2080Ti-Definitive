@@ -7,6 +7,7 @@ from itertools import permutations
 import json
 from pathlib import Path
 import re
+import secrets
 import time
 import uuid
 import urllib.request
@@ -20,10 +21,12 @@ def load_smoke():
     return module
 
 
-def sample(smoke, content):
+def sample(smoke, content, cache_salt=None):
     payload = {"model": smoke.MODEL, "input": content, "stream": True,
                "store": False, "temperature": 0, "max_output_tokens": 96,
                "reasoning": {"effort": "none"}}
+    if cache_salt is not None:
+        payload["cache_salt"] = cache_salt
     quote = smoke.request("/v1/cilai-meter/prepare", payload)
     if quote["input_tokens"] < 4096 or quote["context_tokens"] != 240000:
         raise RuntimeError("The cache probe must cross a native cache block")
@@ -69,6 +72,14 @@ def sample(smoke, content):
             "text": text.strip(), "receipt": receipt}
 
 
+def question_for(order):
+    labels = ("START_MARK", "MIDDLE_MARK", "END_MARK")
+    return ("\nTask: Retrieve the three marker values. The output order is mandatory: "
+            + ", ".join(labels[index] for index in order)
+            + ". Output only their values in that exact order, separated by |. "
+            "Do not reorder them by position in the source text.")
+
+
 def main():
     smoke = load_smoke()
     with urllib.request.urlopen(smoke.BASE + "/metrics", timeout=10) as response:
@@ -84,25 +95,50 @@ def main():
     records = [f"Synthetic record {index:04d}: value {index * 7:06d}." for index in range(1400)]
     records.insert(700, "MIDDLE_MARK=" + markers[1])
     prefix = "START_MARK=" + markers[0] + "\n" + "\n".join(records) + "\nEND_MARK=" + markers[2]
-    question = "\nReturn only the START_MARK, MIDDLE_MARK and END_MARK values, joined with |."
-    rows = [sample(smoke, prefix + question), sample(smoke, prefix + question),
-            sample(smoke, prefix + "\nReturn only the END_MARK, MIDDLE_MARK and START_MARK values, joined with |.")]
-    expected = ["|".join(markers), "|".join(markers), "|".join(reversed(markers))]
-    for index, (row, value) in enumerate(zip(rows, expected, strict=True)):
-        if row["text"] != value or (index and row["receipt"]["usage"]["cached"] <= 0):
-            raise RuntimeError(f"Native prefix probe {index} failed correctness or cache-hit validation")
+    question = question_for((0, 1, 2))
+    reverse_question = question_for((2, 1, 0))
+    details = Path(__file__).with_name("prefix-cache-probe-details.json")
+    result = {"block_tokens": block, "native_cache_config": config, "observations": [], "phase": "running"}
+
+    def persist():
+        temporary = details.with_suffix(".json.tmp")
+        try:
+            temporary.write_text(json.dumps(result, indent=2) + "\n")
+            temporary.replace(details)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+    def record(case, row, expected, cache_expectation):
+        row.update(case=case, expected_text=expected, cache_expectation=cache_expectation)
+        result["observations"].append(row)
+        persist()
+
+    record("cold", sample(smoke, prefix + question), "|".join(markers), "cold")
+    record("repeated", sample(smoke, prefix + question), "|".join(markers), "hit")
+    record("changed_suffix", sample(smoke, prefix + reverse_question), "|".join(reversed(markers)), "hit")
+    record("cold_same_input", sample(smoke, prefix + question, secrets.token_urlsafe(32)),
+           "|".join(markers), "cold")
+    record("cold_changed_input", sample(smoke, prefix + reverse_question, secrets.token_urlsafe(32)),
+           "|".join(reversed(markers)), "cold")
     orders = list(permutations(range(3)))
-    labels = ("START_MARK", "MIDDLE_MARK", "END_MARK")
-    questions = ["\nReturn only the " + ", ".join(labels[index] for index in order)
-                 + " values, joined with |." for order in orders]
+    questions = [question_for(order) for order in orders]
     with ThreadPoolExecutor(max_workers=6) as executor:
         concurrent = list(executor.map(lambda question: sample(smoke, prefix + question), questions))
     for index, (row, order) in enumerate(zip(concurrent, orders, strict=True)):
         value = "|".join(markers[position] for position in order)
-        if row["text"] != value or row["receipt"]["usage"]["cached"] <= 0:
-            raise RuntimeError(f"Concurrent prefix probe {index} failed correctness or cache-hit validation")
-    print(json.dumps({"block_tokens": block, "native_cache_config": config, "requests": rows,
-                      "concurrent_requests": concurrent}), flush=True)
+        record(f"concurrent_{index}", row, value, "hit")
+    failures = []
+    for row in result["observations"]:
+        cached = row["receipt"]["usage"]["cached"]
+        row["text_correct"] = row["text"] == row["expected_text"]
+        row["cache_correct"] = cached > 0 if row["cache_expectation"] == "hit" else cached == 0
+        if not row["text_correct"] or not row["cache_correct"]:
+            failures.append(row["case"])
+    result.update(phase="failed" if failures else "complete", failures=failures)
+    persist()
+    print(json.dumps(result), flush=True)
+    if failures:
+        raise RuntimeError("Native prefix validation failed: " + ", ".join(failures))
 
 
 if __name__ == "__main__":
