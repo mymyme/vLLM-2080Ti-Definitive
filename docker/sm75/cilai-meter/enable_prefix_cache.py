@@ -104,16 +104,6 @@ def main():
         config["Env"] = cache_env(old["Config"]["Env"])
         work = Path(tempfile.mkdtemp(prefix="v035-prefix-cache-", dir="/var/lib/cilai-qwen4-trial"))
         work.chmod(0o755)
-        pending = []
-        identifiers = ops["output"](ops["DOCKER"], "ps", "-a", "--filter", "status=created",
-                                    "--filter", f"name=^{ops['NAME']}-prefix-", "-q", "--no-trunc")
-        for identifier in identifiers.splitlines():
-            prior = ops["inspect"](identifier)
-            if (prior["Image"] == IMAGE and prior["Config"]["Cmd"] == args
-                    and prior["Config"]["Env"] == config["Env"]):
-                pending.append({"id": prior["Id"], "name": prior["Name"],
-                                "host_differences": host_differences(old, prior)})
-        (work / "preexisting-created-candidates.json").write_text(json.dumps(pending, indent=2) + "\n")
         for name in ("smoke.py", "check_prefix_cache.py", "enable_prefix_cache.py"):
             (work / name).write_bytes((ROOT / name).read_bytes())
         runner = RUNNER.read_bytes()
