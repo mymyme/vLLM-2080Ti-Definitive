@@ -19,6 +19,9 @@ RELEASE_SHA = "89ece086a778ceba0011c7ab608ba21421a1be6fe69d2a866702f49e0834e001"
 BASELINE = "908a295d68fe73f1a2429b07fbcc7239ef00b6115010f74e7f75a7c3708e792c"
 IMAGE = "sha256:ecad781cd967e2cd432ffbf08694a3395ec909bcbc5d2ed5dbcc750ac1f81a2b"
 RUNNER = Path("/usr/local/lib/cilai-ai/qwen4-service.py")
+PREFILL_BUDGET = 2560
+NATIVE_ENV = {"VLLM_DISTRIBUTED_USE_SPLIT_GROUP": "1", "NCCL_DEBUG": "INFO",
+              "NCCL_DEBUG_SUBSYS": "INIT,ALLOC,SHM,P2P"}
 
 
 def require(value, message):
@@ -45,19 +48,24 @@ def cache_args(args):
             "Expected chunked prefill without speculative decoding")
     result = list(args)
     result[result.index("--no-enable-prefix-caching")] = "--enable-prefix-caching"
-    result[result.index("--max-num-batched-tokens") + 1] = "4096"
+    result[result.index("--max-num-batched-tokens") + 1] = str(PREFILL_BUDGET)
     return result
 
 
-def validate_candidate(old, staged, args):
+def cache_env(environment):
+    keys = {value.partition("=")[0] for value in environment}
+    require(not keys.intersection(NATIVE_ENV), "Native communication overrides already configured")
+    return [*environment, *(f"{key}={value}" for key, value in NATIVE_ENV.items())]
+
+
+def validate_candidate(old, staged, args, environment):
     require(staged["Image"] == old["Image"] == IMAGE and not staged["State"]["Running"],
             "Candidate image or initial state changed")
-    for key in ("Entrypoint", "User", "WorkingDir", "Labels", "Image", "Env"):
+    for key in ("Entrypoint", "User", "WorkingDir", "Labels", "Image"):
         require(staged["Config"][key] == old["Config"][key], f"Candidate changed Config.{key}")
     require(staged["Config"]["Cmd"] == args, "Candidate arguments differ from the reviewed plan")
-    for key in ("DeviceRequests", "Binds", "Memory", "MemorySwap", "CpuShares", "CpusetCpus",
-                "CpusetMems", "NetworkMode", "IpcMode", "ShmSize", "AutoRemove", "SecurityOpt"):
-        require(staged["HostConfig"][key] == old["HostConfig"][key], f"Candidate changed HostConfig.{key}")
+    require(staged["Config"]["Env"] == environment, "Candidate changed the reviewed environment")
+    require(staged["HostConfig"] == old["HostConfig"], "Candidate changed container runtime settings")
     mounts = lambda container: {item["Destination"]: item for item in container["Mounts"]}
     require(mounts(staged) == mounts(old), "Weights, Engram, metering or snapshot mounts changed")
 
@@ -81,6 +89,7 @@ def main():
         args = cache_args(old["Config"]["Cmd"])
         config, host = copy.deepcopy(old["Config"]), copy.deepcopy(old["HostConfig"])
         config["Cmd"] = args
+        config["Env"] = cache_env(old["Config"]["Env"])
         work = Path(tempfile.mkdtemp(prefix="v035-prefix-cache-", dir="/var/lib/cilai-qwen4-trial"))
         work.chmod(0o755)
         for name in ("smoke.py", "check_prefix_cache.py", "enable_prefix_cache.py"):
@@ -89,9 +98,10 @@ def main():
         (work / "previous-runner.py").write_bytes(runner)
         candidate = f"{ops['NAME']}-prefix-{time.strftime('%Y%m%d-%H%M%S')}"
         target = ops["create"](config, host, candidate)
-        validate_candidate(old, ops["inspect"](target), args)
+        validate_candidate(old, ops["inspect"](target), args, config["Env"])
         (work / "plan.json").write_text(json.dumps({"previous": BASELINE, "candidate": target,
-            "image": IMAGE, "args": args, "native_memory_logic_changed": False}, indent=2))
+            "image": IMAGE, "args": args, "native_environment": NATIVE_ENV,
+            "native_memory_logic_changed": False}, indent=2))
         proof = Path("/var/lib/cilai-qwen4-trial/v035-fast-production-ktq9awy4/fast-production-meter.jsonl")
         receipts = [json.loads(line) for line in proof.read_text().splitlines()]
         receipts = [row for row in receipts if row["case"] == "disconnect"]
@@ -123,12 +133,16 @@ def main():
         release["check_service"] = checked_service
         release["switch"](ops, work, BASELINE, target, runner, "prefix-cache", receipts)
         require(RUNNER.read_bytes() == runner, "Service runner changed")
+        with (work / "candidate-engine.log").open("w") as stream:
+            subprocess.run((ops["DOCKER"], "logs", "--timestamps", "--tail", "4000", target),
+                           stdout=stream, stderr=stream, check=True, timeout=30)
         (work / "gpu-after.csv").write_text(ops["output"]("/usr/bin/nvidia-smi",
             "--query-gpu=index,memory.used,memory.free", "--format=csv,noheader,nounits") + "\n")
         result = {"state": "complete", "container": target, "previous": BASELINE,
                   "invocation": release["current"](ops), "work": str(work),
                   "prefix_cache": True, "max_model_len": 240000, "max_num_seqs": 6,
-                  "max_num_batched_tokens": 4096, "image": IMAGE}
+                  "max_num_batched_tokens": PREFILL_BUDGET, "native_environment": NATIVE_ENV,
+                  "image": IMAGE}
         (work / "complete.json").write_text(json.dumps(result, indent=2))
         print(json.dumps(result), flush=True)
 

@@ -1,7 +1,9 @@
 """Verify native Qwen4 prefix hits, suffix changes and metering on synthetic input."""
 
+from concurrent.futures import ThreadPoolExecutor
 import http.client
 import importlib.util
+from itertools import permutations
 import json
 from pathlib import Path
 import re
@@ -75,7 +77,7 @@ def main():
     if 'enable_prefix_caching="True"' not in config or 'mamba_cache_mode="align"' not in config:
         raise RuntimeError("Native prefix caching and aligned recurrent state are not enabled")
     block = int(re.search(r'mamba_block_size="(\d+)"', config)[1])
-    if block > 4096:
+    if block + 6 > 2560:
         raise RuntimeError("Native cache block exceeds the preserved prefill budget")
     seed = uuid.uuid4().hex[:8]
     markers = [f"START-{seed}", f"MIDDLE-{seed}", f"END-{seed}"]
@@ -89,7 +91,18 @@ def main():
     for index, (row, value) in enumerate(zip(rows, expected, strict=True)):
         if row["text"] != value or (index and row["receipt"]["usage"]["cached"] <= 0):
             raise RuntimeError(f"Native prefix probe {index} failed correctness or cache-hit validation")
-    print(json.dumps({"block_tokens": block, "requests": rows}), flush=True)
+    orders = list(permutations(range(3)))
+    labels = ("START_MARK", "MIDDLE_MARK", "END_MARK")
+    questions = ["\nReturn only the " + ", ".join(labels[index] for index in order)
+                 + " values, joined with |." for order in orders]
+    with ThreadPoolExecutor(max_workers=6) as executor:
+        concurrent = list(executor.map(lambda question: sample(smoke, prefix + question), questions))
+    for index, (row, order) in enumerate(zip(concurrent, orders, strict=True)):
+        value = "|".join(markers[position] for position in order)
+        if row["text"] != value or row["receipt"]["usage"]["cached"] <= 0:
+            raise RuntimeError(f"Concurrent prefix probe {index} failed correctness or cache-hit validation")
+    print(json.dumps({"block_tokens": block, "native_cache_config": config, "requests": rows,
+                      "concurrent_requests": concurrent}), flush=True)
 
 
 if __name__ == "__main__":
