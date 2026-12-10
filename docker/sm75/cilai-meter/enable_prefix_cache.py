@@ -113,11 +113,11 @@ def main():
             except BaseException:
                 if label is not None:
                     with (directory / "candidate-engine.log").open("w") as stream:
-                        subprocess.run((helpers["DOCKER"], "logs", "--tail", "240", target),
-                                       stdout=stream, stderr=stream, check=False)
+                        subprocess.run((helpers["DOCKER"], "logs", "--timestamps", "--tail", "4000", target),
+                                       stdout=stream, stderr=stream, check=False, timeout=30)
                     with (directory / "candidate-state.json").open("w") as stream:
                         subprocess.run((helpers["DOCKER"], "inspect", "--format", "{{json .State}}", target),
-                                       stdout=stream, stderr=stream, check=False)
+                                       stdout=stream, stderr=stream, check=False, timeout=10)
                 raise
 
         release["check_service"] = checked_service
