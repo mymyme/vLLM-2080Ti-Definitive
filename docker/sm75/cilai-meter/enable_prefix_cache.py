@@ -21,7 +21,8 @@ IMAGE = "sha256:ecad781cd967e2cd432ffbf08694a3395ec909bcbc5d2ed5dbcc750ac1f81a2b
 RUNNER = Path("/usr/local/lib/cilai-ai/qwen4-service.py")
 PREFILL_BUDGET = 2560
 NATIVE_ENV = {"VLLM_DISTRIBUTED_USE_SPLIT_GROUP": "1", "NCCL_DEBUG": "INFO",
-              "NCCL_DEBUG_SUBSYS": "INIT,ALLOC,SHM,P2P"}
+              "NCCL_DEBUG_SUBSYS": "INIT,ALLOC,SHM,P2P",
+              "NCCL_COMM_SPLIT_SHARE_RESOURCES": "1"}
 
 
 def require(value, message):
