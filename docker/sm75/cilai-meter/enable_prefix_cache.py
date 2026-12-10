@@ -58,6 +58,16 @@ def cache_env(environment):
     return [*environment, *(f"{key}={value}" for key, value in NATIVE_ENV.items())]
 
 
+def host_differences(old, staged):
+    before, after = old["HostConfig"], staged["HostConfig"]
+    return sorted(key for key in before.keys() | after.keys() if before.get(key) != after.get(key))
+
+
+def validate_runtime(old, staged):
+    changed = host_differences(old, staged)
+    require(not changed, "Running candidate changed HostConfig: " + ", ".join(changed))
+
+
 def validate_candidate(old, staged, args, environment):
     require(staged["Image"] == old["Image"] == IMAGE and not staged["State"]["Running"],
             "Candidate image or initial state changed")
@@ -65,7 +75,9 @@ def validate_candidate(old, staged, args, environment):
         require(staged["Config"][key] == old["Config"][key], f"Candidate changed Config.{key}")
     require(staged["Config"]["Cmd"] == args, "Candidate arguments differ from the reviewed plan")
     require(staged["Config"]["Env"] == environment, "Candidate changed the reviewed environment")
-    require(staged["HostConfig"] == old["HostConfig"], "Candidate changed container runtime settings")
+    for key in ("DeviceRequests", "Binds", "Memory", "MemorySwap", "CpuShares", "CpusetCpus", "CpusetMems",
+                "NetworkMode", "IpcMode", "ShmSize", "AutoRemove", "SecurityOpt", "Privileged", "ReadonlyRootfs"):
+        require(staged["HostConfig"][key] == old["HostConfig"][key], f"Candidate changed HostConfig.{key}")
     mounts = lambda container: {item["Destination"]: item for item in container["Mounts"]}
     require(mounts(staged) == mounts(old), "Weights, Engram, metering or snapshot mounts changed")
 
@@ -92,16 +104,28 @@ def main():
         config["Env"] = cache_env(old["Config"]["Env"])
         work = Path(tempfile.mkdtemp(prefix="v035-prefix-cache-", dir="/var/lib/cilai-qwen4-trial"))
         work.chmod(0o755)
+        pending = []
+        identifiers = ops["output"](ops["DOCKER"], "ps", "-a", "--filter", "status=created",
+                                    "--filter", f"name=^{ops['NAME']}-prefix-", "-q", "--no-trunc")
+        for identifier in identifiers.splitlines():
+            prior = ops["inspect"](identifier)
+            if (prior["Image"] == IMAGE and prior["Config"]["Cmd"] == args
+                    and prior["Config"]["Env"] == config["Env"]):
+                pending.append({"id": prior["Id"], "name": prior["Name"],
+                                "host_differences": host_differences(old, prior)})
+        (work / "preexisting-created-candidates.json").write_text(json.dumps(pending, indent=2) + "\n")
         for name in ("smoke.py", "check_prefix_cache.py", "enable_prefix_cache.py"):
             (work / name).write_bytes((ROOT / name).read_bytes())
         runner = RUNNER.read_bytes()
         (work / "previous-runner.py").write_bytes(runner)
         candidate = f"{ops['NAME']}-prefix-{time.strftime('%Y%m%d-%H%M%S')}"
         target = ops["create"](config, host, candidate)
-        validate_candidate(old, ops["inspect"](target), args, config["Env"])
+        staged = ops["inspect"](target)
         (work / "plan.json").write_text(json.dumps({"previous": BASELINE, "candidate": target,
             "image": IMAGE, "args": args, "native_environment": NATIVE_ENV,
+            "prestart_host_differences": host_differences(old, staged),
             "native_memory_logic_changed": False}, indent=2))
+        validate_candidate(old, staged, args, config["Env"])
         proof = Path("/var/lib/cilai-qwen4-trial/v035-fast-production-ktq9awy4/fast-production-meter.jsonl")
         receipts = [json.loads(line) for line in proof.read_text().splitlines()]
         receipts = [row for row in receipts if row["case"] == "disconnect"]
@@ -113,6 +137,12 @@ def main():
 
         def checked_service(helpers, directory, label, historical=()):
             try:
+                if label is not None:
+                    helpers["wait_ready"](helpers["SNAPSHOT"] / "requests.json")
+                    started = helpers["inspect"](target)
+                    (directory / "running-host-differences.json").write_text(
+                        json.dumps(host_differences(old, started)) + "\n")
+                    validate_runtime(old, started)
                 rows = base_check(helpers, directory, label, historical)
                 if label is not None:
                     path = directory / "prefix-cache-probe.json"
