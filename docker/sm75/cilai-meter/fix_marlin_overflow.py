@@ -24,6 +24,7 @@ BASE_TAG = "vllm-2080ti:0.3.5-vllm0.34.0"
 IMAGE_TAG = "cilai-qwen4:sm75-marlin-f9984240"
 CSRC = Path("/home/cilai/services/qwen4-prefix-cache/sources/vllm-62d4bc3c7e33b1b6c906e233e6af2d3506c482ca.tar.gz")
 CSRC_SHA = "d34df355804b31cb1f7d0aaadc7bbded1df2cece1427c6f43c1fee9ebadec0af"
+RUNNER_SHA = "d0647723b93e88128eac11c7b5a1615da0f794815c6e9d19628dc52c728da4b5"
 
 
 def require(value, message):
@@ -46,6 +47,23 @@ def verify_mounts(before, after, evidence):
     require(expected == actual, "Candidate runtime mount fields differ")
 
 
+def verify_runner_target(source, candidate, image_id, evidence):
+    gate = {"__name__": "cilai_startup_pin_preflight"}
+    exec(compile(source, "candidate-runner.py", "exec"), gate)
+
+    def checked_output(*command):
+        if command == (gate["DOCKER"], "image", "inspect", "--format", "{{.Id}}", IMAGE_TAG):
+            return image_id
+        if command == (gate["DOCKER"], "container", "inspect", gate["CONTAINER"]):
+            return json.dumps([candidate])
+        raise RuntimeError("Unexpected startup preflight command")
+
+    gate["output"] = checked_output
+    require(gate["get_container"]()["Id"] == candidate["Id"], "Startup gate rejected candidate")
+    evidence.write_text(json.dumps({"candidate": candidate["Id"], "image": image_id,
+                                   "image_tag": IMAGE_TAG, "state": "passed"}, indent=2))
+
+
 def main():
     require(os.geteuid() == 0 and socket.gethostname().split(".")[0] == "cilai-Super-Server"
             and Path("/sys/class/dmi/id/board_name").read_text().strip() == "X10DRG-Q",
@@ -66,6 +84,8 @@ def main():
         require(active["Id"] == ACTIVE and active["Image"] == BASE_IMAGE and active["State"]["Running"],
                 "Active comparison instance changed")
         require(ops["ready"](), "Active instance is not ready")
+        runner = helper["RUNNER"].read_bytes()
+        require(hashlib.sha256(runner).hexdigest() == RUNNER_SHA, "Service runner differs from the reviewed baseline")
         template = ops["inspect"](CACHE_TEMPLATE)
         args = template["Config"]["Cmd"]
         require(template["Image"] == BASE_IMAGE and not template["State"]["Running"]
@@ -105,7 +125,7 @@ def main():
         (work / "image.json").write_text(json.dumps({"base": BASE_IMAGE, "image": image_id,
             "upstream_fix": "f99842400d6e574ed6fd87313221bf533fd024f4"}, indent=2))
         config, host = copy.deepcopy(template["Config"]), copy.deepcopy(template["HostConfig"])
-        config["Image"] = image_id
+        config["Image"] = IMAGE_TAG
         target = ops["create"](config, host, ops["NAME"] + "-marlin-" + time.strftime("%Y%m%d-%H%M%S"))
         staged = ops["inspect"](target)
         require(staged["Image"] == image_id and not staged["State"]["Running"], "Candidate image or state differs")
@@ -113,9 +133,13 @@ def main():
             if key != "Image":
                 require(staged["Config"][key] == template["Config"][key], "Candidate changed Config." + key)
         verify_mounts(template["Mounts"], staged["Mounts"], work / "mount-comparison.json")
-        runner = helper["RUNNER"].read_bytes()
         (work / "previous-runner.py").write_bytes(runner)
+        release["OLD_IMAGE"], release["IMAGE"] = BASE_TAG, IMAGE_TAG
+        target_runner = release["make_runner"](runner, BASE_IMAGE, image_id)
+        (work / "candidate-runner.py").write_bytes(target_runner)
+        verify_runner_target(target_runner, staged, image_id, work / "startup-pin-preflight.json")
         plan = {"previous": ACTIVE, "template": CACHE_TEMPLATE, "candidate": target, "image": image_id,
+                "image_tag": IMAGE_TAG, "runner_sha256": hashlib.sha256(target_runner).hexdigest(),
                 "prefix_cache": True, "max_num_batched_tokens": 2560, "native_nan_diagnostics": True,
                 "memory_logic_changed": False, "sampling_logic_changed": False}
         (work / "plan.json").write_text(json.dumps(plan, indent=2))
@@ -171,8 +195,8 @@ def main():
                                        stdout=output, stderr=output, timeout=30, check=False)
 
         release["check_service"] = checked_service
-        release["switch"](ops, work, ACTIVE, target, runner, "marlin-fix", historical)
-        require(helper["RUNNER"].read_bytes() == runner, "Service runner changed")
+        release["switch"](ops, work, ACTIVE, target, target_runner, "marlin-fix", historical)
+        require(helper["RUNNER"].read_bytes() == target_runner, "Service runner differs from the reviewed candidate")
         result = {**plan, "state": "complete", "work": str(work), "original_chat_test": "pending"}
         (work / "complete.json").write_text(json.dumps(result, indent=2))
         print(json.dumps(result), flush=True)
