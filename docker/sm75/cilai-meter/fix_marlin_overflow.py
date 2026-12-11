@@ -20,6 +20,7 @@ HELPER_SHA = "82f02a9b16518f8474849bf4b972156d0365d00ccc42bdda99de40119a7cb3de"
 ACTIVE = "bffac33eddcd984d9f93c8824cb318546f342a928faaa41f176d659e83a270f2"
 CACHE_TEMPLATE = "e35c8989e7881cb03aedd26c7463304836f05aac5bcbe7b0c8a163fa3ec0b3ea"
 BASE_IMAGE = "sha256:ecad781cd967e2cd432ffbf08694a3395ec909bcbc5d2ed5dbcc750ac1f81a2b"
+BASE_TAG = "vllm-2080ti:0.3.5-vllm0.34.0"
 IMAGE_TAG = "cilai-qwen4:sm75-marlin-f9984240"
 CSRC = Path("/home/cilai/services/qwen4-prefix-cache/sources/vllm-62d4bc3c7e33b1b6c906e233e6af2d3506c482ca.tar.gz")
 CSRC_SHA = "d34df355804b31cb1f7d0aaadc7bbded1df2cece1427c6f43c1fee9ebadec0af"
@@ -80,8 +81,10 @@ def main():
         for name in ("smoke.py", "check_prefix_cache.py", "fix_marlin_overflow.py"):
             shutil.copyfile(ROOT / name, work / name)
         docker = ops["DOCKER"]
+        pinned = json.loads(subprocess.check_output([docker, "image", "inspect", BASE_TAG]))[0]
+        require(pinned["Id"] == BASE_IMAGE, "Local build base tag no longer matches production image")
         with (work / "build.log").open("w") as output:
-            subprocess.run([docker, "build", "--network=none", "--build-arg", "BASE_IMAGE=" + BASE_IMAGE,
+            subprocess.run([docker, "build", "--pull=false", "--network=none", "--build-arg", "BASE_IMAGE=" + BASE_TAG,
                             "--build-arg", "MAX_JOBS=4", "-f", str(ROOT / "Dockerfile.marlin"),
                             "-t", IMAGE_TAG, str(context)], stdout=output, stderr=subprocess.STDOUT,
                            check=True, timeout=7200)
