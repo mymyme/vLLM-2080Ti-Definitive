@@ -37,6 +37,15 @@ def native_corrupted(metrics):
     return float(rows[0].rsplit(" ", 1)[1])
 
 
+def verify_mounts(before, after, evidence):
+    expected = {mount["Destination"]: mount for mount in before}
+    actual = {mount["Destination"]: mount for mount in after}
+    require(len(expected) == len(before) and len(actual) == len(after), "Duplicate mount destination")
+    evidence.write_text(json.dumps({"expected": expected, "actual": actual,
+                                   "same": expected == actual}, indent=2))
+    require(expected == actual, "Candidate runtime mount fields differ")
+
+
 def main():
     require(os.geteuid() == 0 and socket.gethostname().split(".")[0] == "cilai-Super-Server"
             and Path("/sys/class/dmi/id/board_name").read_text().strip() == "X10DRG-Q",
@@ -103,7 +112,7 @@ def main():
         for key in template["Config"]:
             if key != "Image":
                 require(staged["Config"][key] == template["Config"][key], "Candidate changed Config." + key)
-        require(staged["Mounts"] == template["Mounts"], "Candidate runtime mounts differ")
+        verify_mounts(template["Mounts"], staged["Mounts"], work / "mount-comparison.json")
         runner = helper["RUNNER"].read_bytes()
         (work / "previous-runner.py").write_bytes(runner)
         plan = {"previous": ACTIVE, "template": CACHE_TEMPLATE, "candidate": target, "image": image_id,
